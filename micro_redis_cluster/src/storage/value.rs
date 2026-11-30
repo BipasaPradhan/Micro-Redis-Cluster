@@ -26,12 +26,4 @@ impl End {
             End::Right => list.push_back(item),
         }
     }
-
-    // Remove and return the item from list
-    pub(super) fn pop(self, list: &mut VecDeque<Vec<u8>>) -> Option<Vec<u8>> {
-        match self {
-            End::Left => list.pop_front(),
-            End::Right => list.pop_back(),
-        }
-    }
 }

@@ -4,10 +4,9 @@ use std::io;
 
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::commands::{self, Outcome};
+use crate::commands;
 use crate::protocol::Connection;
-use crate::session::Session;
-use crate::storage::Databases;
+use crate::storage::Db;
 
 /// Bind to host:port and serve clients forever
 pub async fn run(host: &str, port: u16) -> io::Result<()> {
@@ -18,13 +17,13 @@ pub async fn run(host: &str, port: u16) -> io::Result<()> {
 
 /// Accept clients on a binded listener, one task per connection
 pub async fn serve(listener: TcpListener) -> io::Result<()> {
-    let databases = Databases::new();
+    let db = Db::new();
 
     loop {
         let (socket, addr) = listener.accept().await?;
-        let databases = databases.clone();
+        let db = db.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_connection(socket, databases).await {
+            if let Err(e) = handle_connection(socket, db).await {
                 eprintln!("{addr}: {e}");
             }
         });
@@ -32,24 +31,13 @@ pub async fn serve(listener: TcpListener) -> io::Result<()> {
 }
 
 /// Serve one client: read a command, execute it, and send the reply.
-async fn handle_connection(socket: TcpStream, databases: Databases) -> io::Result<()> {
+async fn handle_connection(socket: TcpStream, db: Db) -> io::Result<()> {
     let mut conn = Connection::new(socket);
-    let mut session = Session::new(&databases);
 
-    loop {
-        let Some(args) = conn.read_command().await? else {
-            return Ok(()); // client disconnected
-        };
-
-        let reply = match commands::execute(&mut session, &databases, &args) {
-            Outcome::Reply(reply) => reply,
-            Outcome::Block(blocked) => {
-                tokio::select! {
-                    reply = blocked.wait() => reply,
-                    () = conn.closed() => return Ok(()),
-                }
-            }
-        };
+    while let Some(args) = conn.read_command().await? {
+        let reply = commands::execute(&db, &args);
         conn.write_reply(reply).await?;
     }
+
+    Ok(())
 }

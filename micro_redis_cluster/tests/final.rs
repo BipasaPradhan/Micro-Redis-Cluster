@@ -1,43 +1,10 @@
 mod common;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::{Client, bulk, int, ok, start_server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn blocked_clients_do_not_slow_down_others() {
-    let addr = start_server().await;
-    let mut blocked = Vec::new();
-    for i in 0..100 {
-        blocked.push(tokio::spawn(async move {
-            let mut c = Client::connect(addr).await;
-            c.cmd(&["BLPOP", &format!("never{i}"), "0"]).await
-        }));
-    }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    let mut c = Client::connect(addr).await;
-    let start = Instant::now();
-    for i in 0..100 {
-        let key = format!("k{i}");
-        assert_eq!(c.cmd(&["SET", &key, "v"]).await, ok());
-        assert_eq!(c.cmd(&["GET", &key]).await, bulk("v"));
-    }
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "took {:?}",
-        start.elapsed()
-    );
-
-    for b in &blocked {
-        assert!(!b.is_finished()); // still blocked, as they should be
-    }
-    for b in blocked {
-        b.abort();
-    }
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bad_client_does_not_affect_others() {

@@ -40,17 +40,6 @@ async fn push_needs_a_value() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn lists_are_per_database() {
-    let addr = start_server().await;
-    let mut db1 = Client::connect(addr).await;
-    assert_eq!(db1.cmd(&["SELECT", "1"]).await, ok());
-    assert_eq!(db1.cmd(&["RPUSH", "l", "a", "b"]).await, int(2));
-
-    let mut db0 = Client::connect(addr).await;
-    assert_eq!(db0.cmd(&["RPUSH", "l", "z"]).await, int(1));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_pushes_lose_nothing() {
     let addr = start_server().await;
     let tasks: Vec<_> = (0..50)

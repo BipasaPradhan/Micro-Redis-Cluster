@@ -2,26 +2,10 @@
 
 mod common;
 
-use common::{Client, bulk, null, ok, start_server};
+use common::{Client, bulk, ok, start_server};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn databases_are_independent() {
-    let addr = start_server().await;
-
-    let mut in_db1 = Client::connect(addr).await;
-    assert_eq!(in_db1.cmd(&["SELECT", "1"]).await, ok());
-    assert_eq!(in_db1.cmd(&["SET", "k", "one"]).await, ok());
-
-    let mut in_db0 = Client::connect(addr).await;
-    assert_eq!(in_db0.cmd(&["GET", "k"]).await, null());
-
-    let mut also_db1 = Client::connect(addr).await;
-    assert_eq!(also_db1.cmd(&["SELECT", "1"]).await, ok());
-    assert_eq!(also_db1.cmd(&["GET", "k"]).await, bulk("one"));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn default_database_is_shared() {
+async fn all_clients_share_one_database() {
     let addr = start_server().await;
     let mut a = Client::connect(addr).await;
     let mut b = Client::connect(addr).await;
@@ -30,50 +14,25 @@ async fn default_database_is_shared() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn select_must_be_the_first_command() {
+async fn select_zero_succeeds_at_any_time() {
     let addr = start_server().await;
     let mut c = Client::connect(addr).await;
-    c.cmd(&["PING"]).await;
-    assert!(c.cmd(&["SELECT", "1"]).await.is_error());
+    assert_eq!(c.cmd(&["SELECT", "0"]).await, ok());
     assert_eq!(c.cmd(&["SET", "k", "v"]).await, ok());
-
-    let mut in_db0 = Client::connect(addr).await;
-    assert_eq!(in_db0.cmd(&["GET", "k"]).await, bulk("v"));
+    assert_eq!(c.cmd(&["SELECT", "0"]).await, ok());
+    assert_eq!(c.cmd(&["GET", "k"]).await, bulk("v"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn select_rejects_bad_indexes() {
+async fn select_rejects_every_other_index() {
     let addr = start_server().await;
-    for bad in ["16", "-1", "abc"] {
-        let mut c = Client::connect(addr).await;
+    let mut c = Client::connect(addr).await;
+    for bad in ["1", "15", "16", "-1", "abc"] {
         assert!(
             c.cmd(&["SELECT", bad]).await.is_error(),
             "{bad} should fail"
         );
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_clients_in_all_databases() {
-    let addr = start_server().await;
-    let tasks: Vec<_> = (0..16)
-        .map(|i| {
-            tokio::spawn(async move {
-                let index = i.to_string();
-                let value = format!("db{i}");
-                let mut c = Client::connect(addr).await;
-                assert_eq!(c.cmd(&["SELECT", &index]).await, ok());
-                assert_eq!(c.cmd(&["SET", "shared", &value]).await, ok());
-            })
-        })
-        .collect();
-    for t in tasks {
-        t.await.unwrap();
-    }
-
-    for i in 0..16 {
-        let mut c = Client::connect(addr).await;
-        assert_eq!(c.cmd(&["SELECT", &i.to_string()]).await, ok());
-        assert_eq!(c.cmd(&["GET", "shared"]).await, bulk(&format!("db{i}")));
-    }
+    // a failed SELECT doesn't break the connection
+    assert_eq!(c.cmd(&["SET", "k", "v"]).await, ok());
 }
