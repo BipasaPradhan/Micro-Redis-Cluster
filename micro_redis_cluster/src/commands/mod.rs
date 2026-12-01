@@ -1,5 +1,6 @@
 mod exists;
 mod get;
+mod list;
 mod ping;
 mod push;
 mod select;
@@ -29,6 +30,10 @@ pub fn execute(db: &Db, args: &[Vec<u8>]) -> Reply {
 
         b"RPUSH" => push::push(db, rest, End::Right, "rpush"),
 
+        b"LRANGE" => list::lrange(db, rest),
+
+        b"LLEN" => list::llen(db, rest),
+
         _ => Reply::error(format!(
             "ERR unknown command '{}'",
             String::from_utf8_lossy(name)
@@ -45,6 +50,24 @@ fn wrong_arity(command: &str) -> Reply {
 
 fn wrong_type() -> Reply {
     Reply::error("WRONGTYPE Operation against a key holding the wrong kind of value")
+}
+
+/// The error Redis gives when an argument should be an integer but isn't
+fn not_an_integer() -> Reply {
+    Reply::error("ERR value is not an integer or out of range")
+}
+
+fn parse_integer(bytes: &[u8]) -> Option<i64> {
+    let digits = bytes.strip_prefix(b"-").unwrap_or(bytes);
+    let canonical = match digits {
+        [b'0'] => digits.len() == bytes.len(), // "0" yes, "-0" no
+        [b'1'..=b'9', rest @ ..] => rest.iter().all(u8::is_ascii_digit),
+        _ => false,
+    };
+    if !canonical {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()?.parse().ok() // still fails on overflow
 }
 
 #[cfg(test)]

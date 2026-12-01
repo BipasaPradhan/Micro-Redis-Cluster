@@ -10,6 +10,7 @@ futures = "0.3.34"
 resp-rs = { version = "0.3.0", features = ["codec"] }
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["codec"] }
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 
 # If the code panics -> stop the whole process to not have half updates databases. 
 

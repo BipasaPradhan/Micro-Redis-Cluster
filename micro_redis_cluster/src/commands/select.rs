@@ -1,6 +1,6 @@
 //! SELECT index
 
-use super::wrong_arity;
+use super::{not_an_integer, parse_integer, wrong_arity};
 use crate::protocol::Reply;
 
 /// Switch the session to database `index` (0-15) and reply OK
@@ -10,7 +10,7 @@ pub fn select(args: &[Vec<u8>]) -> Reply {
     };
 
     let Some(index) = parse_integer(index) else {
-        return Reply::error("ERR value is either not an integer or out of range");
+        return not_an_integer();
     };
 
     if index != 0 {
@@ -18,10 +18,6 @@ pub fn select(args: &[Vec<u8>]) -> Reply {
     }
 
     Reply::ok()
-}
-
-fn parse_integer(bytes: &[u8]) -> Option<i64> {
-    std::str::from_utf8(bytes).ok()?.parse().ok()
 }
 
 #[cfg(test)]
@@ -55,7 +51,7 @@ mod tests {
         );
         assert_eq!(
             select_str("abc"),
-            Reply::error("ERR value is either not an integer or out of range")
+            Reply::error("ERR value is not an integer or out of range")
         );
     }
 

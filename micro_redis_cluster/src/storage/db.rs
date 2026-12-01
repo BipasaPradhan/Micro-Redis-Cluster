@@ -68,6 +68,35 @@ impl Db {
         Ok(list.len())
     }
 
+    /// LRANGE: items from the given list key from index `start` to `stop` -> inclusive, with negative indices starting from the back, missing keys are 0
+    pub fn list_range(&self, key: &[u8], start: i64, stop: i64) -> Result<Vec<Vec<u8>>, WrongType> {
+        let state = self.lock();
+
+        match state.entries.get(key) {
+            None => Ok(Vec::new()),
+
+            Some(Value::String(_)) => Err(WrongType),
+
+            Some(Value::List(list)) => match resolve_range(list.len(), start, stop) {
+                None => Ok(Vec::new()),
+                Some((from, to)) => Ok(list.range(from..=to).cloned().collect()),
+            },
+        }
+    }
+
+    /// LLEN: the length of the list at `key` -> missing key is 0
+    pub fn list_len(&self, key: &[u8]) -> Result<usize, WrongType> {
+        let state = self.lock();
+
+        match state.entries.get(key) {
+            None => Ok(0),
+
+            Some(Value::String(_)) => Err(WrongType),
+
+            Some(Value::List(list)) => Ok(list.len()),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("database lock poisoned")
     }
@@ -80,6 +109,23 @@ impl Db {
             _ => None,
         }
     }
+}
+
+// To turn indices into list slices
+fn resolve_range(len: usize, start: i64, stop: i64) -> Option<(usize, usize)> {
+    let len = len as i64;
+
+    let start = if start < 0 { len + start } else { start };
+    let stop = if stop < 0 { len + stop } else { stop };
+
+    let start = start.max(0);
+    if start >= len || start > stop {
+        return None;
+    }
+
+    let stop = stop.min(len - 1);
+
+    Some((start as usize, stop as usize))
 }
 
 #[cfg(test)]
