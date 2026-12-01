@@ -58,6 +58,11 @@ where
             .await
             .map_err(into_io_error)
     }
+
+    /// Send an already-encoded RESP frame
+    pub async fn write_frame(&mut self, frame: Frame) -> io::Result<()> {
+        self.framed.send(frame).await.map_err(into_io_error)
+    }
 }
 
 /// Turn a parsed frame into command arguments -> clients send as array of bulk strings
@@ -77,7 +82,7 @@ fn frame_to_args(frame: Frame) -> io::Result<Vec<Vec<u8>>> {
 }
 
 /// Convert resp-rs's error type into an io::Error -> close connection
-fn into_io_error(e: CodecError) -> io::Error {
+pub(super) fn into_io_error(e: CodecError) -> io::Error {
     match e {
         CodecError::Io(e) => e,
         other => io::Error::new(io::ErrorKind::InvalidData, other),
