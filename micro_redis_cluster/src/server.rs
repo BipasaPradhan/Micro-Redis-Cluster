@@ -9,9 +9,12 @@ use crate::protocol::Connection;
 use crate::storage::Db;
 
 /// Bind to host:port and serve clients forever
-pub async fn run(host: &str, port: u16) -> io::Result<()> {
+pub async fn run(host: &str, port: u16, advertise: &str) -> io::Result<()> {
     let listener = TcpListener::bind((host, port)).await?;
-    println!("micro-redis listening on {}", listener.local_addr()?);
+    println!(
+        "storage node listening on {}, advertised as {advertise}",
+        listener.local_addr()?
+    );
     serve(listener).await
 }
 

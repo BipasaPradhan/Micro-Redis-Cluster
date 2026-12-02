@@ -2,9 +2,23 @@
 
 use clap::Parser;
 use micro_redis_cluster::{cli::Args, server};
+use std::process::ExitCode;
 
 #[tokio::main]
-async fn main() -> std::io::Result<()> {
+async fn main() -> ExitCode {
     let args = Args::parse();
-    server::run(&args.host, args.port).await
+
+    let advertise = match args.advertised() {
+        Ok(addr) => addr,
+        Err(e) => {
+            eprintln!("node: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(e) = server::run(&args.host, args.port, &advertise).await {
+        eprintln!("node: {e}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }

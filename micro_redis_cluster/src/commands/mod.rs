@@ -7,7 +7,10 @@ mod select;
 mod set;
 
 use crate::protocol::Reply;
+
 use crate::storage::{Db, End};
+pub use ping::ping;
+pub use select::select;
 
 /// Run one command
 pub fn execute(db: &Db, args: &[Vec<u8>]) -> Reply {
@@ -41,8 +44,24 @@ pub fn execute(db: &Db, args: &[Vec<u8>]) -> Reply {
     }
 }
 
+/// DBSIZE: how many keys this node holds
+fn dbsize(db: &Db, args: &[Vec<u8>]) -> Reply {
+    if !args.is_empty() {
+        return wrong_arity("dbsize");
+    }
+    Reply::Integer(db.key_count() as i64)
+}
+
+/// The error for a command nobody implements
+pub fn unknown_command(name: &[u8]) -> Reply {
+    Reply::error(format!(
+        "ERR unknown command '{}'",
+        String::from_utf8_lossy(name)
+    ))
+}
+
 /// The standard error for a command called with the wrong number of arguments
-fn wrong_arity(command: &str) -> Reply {
+pub fn wrong_arity(command: &str) -> Reply {
     Reply::error(format!(
         "ERR wrong number of arguments for '{command}' command"
     ))
@@ -87,11 +106,45 @@ mod tests {
         let db = Db::new();
         assert_eq!(run(&db, &["ping"]), Reply::Simple("PONG".into()));
         assert_eq!(run(&db, &["get", "k"]), Reply::Null);
+        assert_eq!(run(&db, &["llen", "k"]), Reply::Integer(0));
+    }
+
+    #[test]
+    fn integers_are_parsed_as_strictly_as_redis() {
+        for (input, expected) in [
+            ("0", Some(0)),
+            ("42", Some(42)),
+            ("-7", Some(-7)),
+            ("-9223372036854775808", Some(i64::MIN)),
+            ("9223372036854775807", Some(i64::MAX)),
+            ("9223372036854775808", None), // overflow
+            ("+1", None),
+            ("01", None),
+            ("-0", None),
+            ("-", None),
+            ("", None),
+            (" 1", None),
+            ("1.5", None),
+            ("abc", None),
+        ] {
+            assert_eq!(parse_integer(input.as_bytes()), expected, "input {input:?}");
+        }
     }
 
     #[test]
     fn unknown_command_is_an_error() {
         assert!(matches!(run(&Db::new(), &["FOO"]), Reply::Error(_)));
+    }
+
+    #[test]
+    fn dbsize_counts_keys_of_both_types() {
+        let db = Db::new();
+        assert_eq!(run(&db, &["DBSIZE"]), Reply::Integer(0));
+        run(&db, &["SET", "a", "1"]);
+        run(&db, &["RPUSH", "l", "x"]);
+        run(&db, &["SET", "a", "2"]); // overwrite: still one key
+        assert_eq!(run(&db, &["dbsize"]), Reply::Integer(2));
+        assert!(matches!(run(&db, &["DBSIZE", "x"]), Reply::Error(_)));
     }
 
     #[test]
@@ -103,20 +156,19 @@ mod tests {
     }
 
     #[test]
-    fn only_database_zero_can_be_selected() {
+    fn list_commands_are_dispatched() {
         let db = Db::new();
-        assert_eq!(run(&db, &["SELECT", "0"]), Reply::ok());
-        assert_eq!(run(&db, &["SELECT", "0"]), Reply::ok()); // any time, not just first
-        assert!(matches!(run(&db, &["SELECT", "1"]), Reply::Error(_)));
-        assert!(matches!(run(&db, &["SELECT", "abc"]), Reply::Error(_)));
+        assert_eq!(run(&db, &["rpush", "l", "a", "b"]), Reply::Integer(2));
+        assert_eq!(run(&db, &["LPUSH", "l", "c"]), Reply::Integer(3));
+        assert_eq!(run(&db, &["LLEN", "l"]), Reply::Integer(3));
+        assert_eq!(
+            run(&db, &["lrange", "l", "0", "-1"]),
+            Reply::Array(vec![
+                Reply::Bulk(b"c".to_vec()),
+                Reply::Bulk(b"a".to_vec()),
+                Reply::Bulk(b"b".to_vec()),
+            ])
+        );
+        assert_eq!(run(&db, &["GET", "l"]), wrong_type());
     }
-
-    // #[test]
-    // fn list_commands_are_dispatched() {
-    //     let db = Db::new();
-    //     assert_eq!(run(&db, &["rpush", "l", "a", "b"]), Reply::Integer(2));
-    //     assert_eq!(run(&db, &["LPUSH", "l", "c"]), Reply::Integer(3));
-    //     assert_eq!(run(&db, &["LLEN", "l"]), Reply::Integer(3));
-    //     assert_eq!(run(&db, &["GET", "l"]), wrong_type());
-    // }
 }

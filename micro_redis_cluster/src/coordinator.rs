@@ -68,8 +68,11 @@ async fn execute(state: &State, args: &[Vec<u8>]) -> Reply {
     // only known and handled redis commands
     match name.to_ascii_uppercase().as_slice() {
         b"PING" => commands::ping(rest),
+
         b"RING" => state.ring().to_reply(),
+
         b"STATUS" => status(state).await,
+
         b"ADDNODE" | b"REMOVENODE" => {
             Reply::error("ERR membership changes are not implemented yet")
         }

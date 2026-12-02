@@ -97,6 +97,11 @@ impl Db {
         }
     }
 
+    /// DBSIZE: how many keys exist
+    pub fn key_count(&self) -> usize {
+        self.lock().entries.len()
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("database lock poisoned")
     }
@@ -316,5 +321,66 @@ mod tests {
                 .collect();
             assert_eq!(mine, (0..500).collect::<Vec<_>>());
         }
+    }
+
+    fn abcde() -> Db {
+        let db = Db::new();
+        db.push(b"l".to_vec(), bytes(&["a", "b", "c", "d", "e"]), End::Right)
+            .unwrap();
+        db
+    }
+
+    #[test]
+    fn resolve_range_follows_redis_rules() {
+        // len 5: indexes 0..=4, or -5..=-1
+        assert_eq!(resolve_range(5, 0, -1), Some((0, 4))); // whole list
+        assert_eq!(resolve_range(5, 1, 3), Some((1, 3)));
+        assert_eq!(resolve_range(5, -2, -1), Some((3, 4))); // last two
+        assert_eq!(resolve_range(5, -100, 1), Some((0, 1))); // start clamped to 0
+        assert_eq!(resolve_range(5, 2, 100), Some((2, 4))); // stop clamped to end
+        assert_eq!(resolve_range(5, 3, 1), None); // start > stop
+        assert_eq!(resolve_range(5, 5, 10), None); // start past the end
+        assert_eq!(resolve_range(5, 0, -6), None); // stop before the beginning
+        assert_eq!(resolve_range(5, -1, -1), Some((4, 4)));
+        assert_eq!(resolve_range(5, i64::MIN, i64::MAX), Some((0, 4))); // no overflow
+        assert_eq!(resolve_range(0, 0, -1), None); // empty list
+    }
+
+    #[test]
+    fn list_range_returns_the_items() {
+        let db = abcde();
+        assert_eq!(
+            db.list_range(b"l", 0, -1),
+            Ok(bytes(&["a", "b", "c", "d", "e"]))
+        );
+        assert_eq!(db.list_range(b"l", 1, 2), Ok(bytes(&["b", "c"])));
+        assert_eq!(db.list_range(b"l", -2, -1), Ok(bytes(&["d", "e"])));
+        assert_eq!(db.list_range(b"l", 3, 1), Ok(vec![]));
+    }
+
+    #[test]
+    fn list_range_of_a_missing_key_is_empty() {
+        assert_eq!(Db::new().list_range(b"nope", 0, -1), Ok(vec![]));
+    }
+
+    #[test]
+    fn list_range_and_len_on_a_string_are_wrongtype() {
+        let db = Db::new();
+        db.set_string(b"s".to_vec(), b"v".to_vec());
+        assert_eq!(db.list_range(b"s", 0, -1), Err(WrongType));
+        assert_eq!(db.list_len(b"s"), Err(WrongType));
+    }
+
+    #[test]
+    fn list_len_counts_items() {
+        assert_eq!(abcde().list_len(b"l"), Ok(5));
+        assert_eq!(Db::new().list_len(b"nope"), Ok(0));
+    }
+
+    #[test]
+    fn list_range_does_not_change_the_list() {
+        let db = abcde();
+        db.list_range(b"l", 1, 2).unwrap();
+        assert_eq!(db.list_len(b"l"), Ok(5));
     }
 }

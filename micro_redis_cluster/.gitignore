@@ -1,2 +1,4 @@
 /target
 /run
+mrc-history-*.jsonl
+../goms-2026-t1-tools

@@ -13,6 +13,24 @@ pub struct Args {
     /// Port to listen on
     #[arg(short, long, default_value_t = 6379)]
     pub port: u16,
+
+    /// The address other machines use to reach this node ("ip:port")
+    #[arg(long)]
+    pub advertise: Option<String>,
+}
+
+impl Args {
+    /// The address this node is known by in the ring
+    pub fn advertised(&self) -> Result<String, String> {
+        match &self.advertise {
+            Some(addr) => Ok(addr.clone()),
+            None if self.host == "0.0.0.0" || self.host == "::" => Err(format!(
+                "binding {} needs --advertise <ip:port>, the address other machines use",
+                self.host
+            )),
+            None => Ok(format!("{}:{}", self.host, self.port)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -38,6 +56,33 @@ mod tests {
                 .port,
             7001
         );
+    }
+
+    #[test]
+    fn the_advertised_address_defaults_to_host_and_port() {
+        let args = Args::try_parse_from(["node", "--port", "7001"]).unwrap();
+        assert_eq!(args.advertised(), Ok("127.0.0.1:7001".to_string()));
+    }
+
+    #[test]
+    fn the_advertised_address_can_be_set() {
+        let args = Args::try_parse_from([
+            "node",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "7001",
+            "--advertise",
+            "192.168.1.20:7001",
+        ])
+        .unwrap();
+        assert_eq!(args.advertised(), Ok("192.168.1.20:7001".to_string()));
+    }
+
+    #[test]
+    fn binding_every_interface_requires_an_advertised_address() {
+        let args = Args::try_parse_from(["node", "--host", "0.0.0.0", "--port", "7001"]).unwrap();
+        assert!(args.advertised().is_err());
     }
 
     #[test]
