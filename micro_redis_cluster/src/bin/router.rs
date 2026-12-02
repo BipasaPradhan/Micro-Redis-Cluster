@@ -20,7 +20,7 @@ struct Args {
     port: u16,
 
     /// The coordinator's address
-    #[arg(long, default_value = "127.0.0.1:7000")]
+    #[arg(long, default_value = "127.0.0.1:7400")]
     coordinator: String,
 }
 

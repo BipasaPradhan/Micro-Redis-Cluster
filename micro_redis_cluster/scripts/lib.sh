@@ -33,6 +33,18 @@ else
     PROBE_HOST="$BIND_HOST"
 fi
 
+ensure_port_free() {
+    local port=$1 name=$2
+    if (: >"/dev/tcp/$PROBE_HOST/$port") 2>/dev/null; then
+        echo "can't start $name: port $port is already in use by another program." >&2
+        if command -v lsof >/dev/null 2>&1; then
+            lsof -nP -iTCP:"$port" -sTCP:LISTEN >&2 || true
+        fi
+        echo "Stop that program, or pick another port." >&2
+        exit 1
+    fi
+}
+
 start() {
     local name=$1
     shift
@@ -45,11 +57,10 @@ start() {
     echo $! >"$RUN/$name.pid"
 }
 
-# wait_for_port PORT NAME: wait until NAME accepts connections on PORT.
 wait_for_port() {
     local port=$1 name=$2 pid
     pid=$(cat "$RUN/$name.pid")
-    for _ in $(seq 1 100); do
+    for _ in $(seq 1 300); do 
         if (: >"/dev/tcp/$PROBE_HOST/$port") 2>/dev/null; then
             return 0
         fi
@@ -68,7 +79,7 @@ wait_for_port() {
 stop_pidfile() {
     local file=$1 pid
     pid=$(cat "$file")
-    kill -CONT "$pid" 2>/dev/null || true 
+    kill -CONT "$pid" 2>/dev/null || true # in case mrc-check left it paused
     kill "$pid" 2>/dev/null || true
     rm -f "$file"
 }

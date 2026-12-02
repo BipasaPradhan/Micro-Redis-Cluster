@@ -37,6 +37,8 @@ pub fn execute(db: &Db, args: &[Vec<u8>]) -> Reply {
 
         b"LLEN" => list::llen(db, rest),
 
+        b"DBSIZE" => dbsize(db, rest),
+
         _ => Reply::error(format!(
             "ERR unknown command '{}'",
             String::from_utf8_lossy(name)

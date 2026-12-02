@@ -27,9 +27,8 @@ for port in 6379 6380; do
     routers="$routers $(scripts/start-router.sh "$port" "$coordinator")"
 done
 
+
 echo "cluster is up:"
 echo "  coordinator: $coordinator"
 echo "  nodes: $nodes  (${VNODES:-100} vnodes each)"
 echo "  routers: $routers"
-echo "try: redis-cli -h $PUBLIC_HOST -p 6379 SET hello world"
-echo "     $BIN/cluster-ctl --coordinator $coordinator status"

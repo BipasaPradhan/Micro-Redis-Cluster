@@ -12,7 +12,7 @@ use micro_redis_cluster::protocol::{Client, Frame};
 )]
 struct Args {
     /// The coordinator's address
-    #[arg(long, default_value = "127.0.0.1:7000")]
+    #[arg(long, default_value = "127.0.0.1:7400")]
     coordinator: String,
 
     #[command(subcommand)]

@@ -56,8 +56,8 @@ impl Router {
 
 /// Bind to host:port and route for the cluster run by `coordinator`
 pub async fn run(host: &str, port: u16, coordinator: &str) -> io::Result<()> {
-    let listener = TcpListener::bind((host, port)).await?;
     let ring = fetch_ring_with_retries(coordinator).await?;
+    let listener = TcpListener::bind((host, port)).await?;
 
     println!(
         "router listening on {}, coordinator {coordinator}, ring epoch {} with {} nodes",
@@ -65,7 +65,6 @@ pub async fn run(host: &str, port: u16, coordinator: &str) -> io::Result<()> {
         ring.epoch(),
         ring.nodes().len()
     );
-
     serve(listener, coordinator, ring).await
 }
 
@@ -97,19 +96,28 @@ pub async fn fetch_ring(coordinator: &str) -> io::Result<Ring> {
 }
 
 async fn fetch_ring_with_retries(coordinator: &str) -> io::Result<Ring> {
-    let mut attempts = 0;
+    const ATTEMPT_LIMIT: Duration = Duration::from_secs(1);
+    const GIVE_UP_AFTER: Duration = Duration::from_secs(10);
+
+    let deadline = tokio::time::Instant::now() + GIVE_UP_AFTER;
+    let mut reported = false;
     loop {
-        match fetch_ring(coordinator).await {
-            Ok(ring) => return Ok(ring),
-            Err(e) if attempts < 50 => {
-                attempts += 1;
-                if attempts == 1 {
-                    eprintln!("router: waiting for coordinator {coordinator}: {e}");
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            Err(e) => return Err(e),
+        let error = match tokio::time::timeout(ATTEMPT_LIMIT, fetch_ring(coordinator)).await {
+            Ok(Ok(ring)) => return Ok(ring),
+            Ok(Err(e)) => e,
+            Err(_) => io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{coordinator} accepted the connection but didn't answer RING"),
+            ),
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(error);
         }
+        if !reported {
+            eprintln!("router: waiting for coordinator {coordinator}: {error}");
+            reported = true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -155,6 +163,7 @@ impl Session {
                     let name = String::from_utf8_lossy(&upper).to_lowercase();
                     return commands::wrong_arity(&name).into_resp_frame();
                 };
+
                 let ring = self.router.ring();
                 let owner = ring.owner(key);
                 self.forward(owner, args).await
@@ -187,7 +196,7 @@ impl Session {
             command.extend(keys);
             match self.forward(owner, &command).await {
                 Frame::Integer(n) => total += n,
-                other => return other,
+                other => return other, // an error from a node: pass it on
             }
         }
         Frame::Integer(total)
@@ -199,9 +208,13 @@ impl Session {
             Ok(node) => node.call(args).await,
             Err(e) => Err(e),
         };
+
         match result {
             Ok(reply) => reply,
             Err(e) => {
+                // The connection is broken (and the Client refuses reuse), so
+                // forget it; the next command to this node reconnects. We
+                // can't know whether the command ran, so we don't retry it.
                 self.nodes.remove(addr);
                 error(&format!("ERR storage node {addr} unavailable: {e}"))
             }
@@ -213,7 +226,6 @@ impl Session {
             let client = Client::connect(addr).await?;
             self.nodes.insert(addr.to_string(), client);
         }
-
         Ok(self.nodes.get_mut(addr).expect("inserted above"))
     }
 }
