@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod commands;
 pub mod coordinator;
+pub mod messages;
 pub mod protocol;
 pub mod ring;
 pub mod router;

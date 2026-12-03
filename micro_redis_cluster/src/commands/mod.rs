@@ -1,57 +1,56 @@
 mod exists;
 mod get;
+mod internal;
 mod list;
 mod ping;
 mod push;
 mod select;
 mod set;
 
+use crate::messages::{self, NodeRequest};
 use crate::protocol::Reply;
+use crate::storage::{Db, End, NotOwner};
 
-use crate::storage::{Db, End};
 pub use ping::ping;
 pub use select::select;
 
 /// Run one command
-pub fn execute(db: &Db, args: &[Vec<u8>]) -> Reply {
+pub async fn execute(db: &Db, args: &[Vec<u8>]) -> Reply {
     let Some((name, rest)) = args.split_first() else {
-        return Reply::error("ERR empty command").into();
+        return Reply::error("ERR empty command");
     };
+    let upper = name.to_ascii_uppercase();
 
-    match name.to_ascii_uppercase().as_slice() {
+    if NodeRequest::is_internal(&upper) {
+        return internal::execute(db, args);
+    }
+
+    match upper.as_slice() {
         b"PING" => ping::ping(rest),
 
         b"SELECT" => select::select(rest),
 
-        b"GET" => get::get(db, rest),
+        b"GET" => get::get(db, rest).await,
 
-        b"SET" => set::set(db, rest),
+        b"SET" => set::set(db, rest).await,
 
-        b"EXISTS" => exists::exists(db, rest),
+        b"EXISTS" => exists::exists(db, rest).await,
 
-        b"LPUSH" => push::push(db, rest, End::Left, "lpush"),
+        b"LPUSH" => push::push(db, rest, End::Left, "lpush").await,
 
-        b"RPUSH" => push::push(db, rest, End::Right, "rpush"),
+        b"RPUSH" => push::push(db, rest, End::Right, "rpush").await,
 
-        b"LRANGE" => list::lrange(db, rest),
+        b"LRANGE" => list::lrange(db, rest).await,
 
-        b"LLEN" => list::llen(db, rest),
+        b"LLEN" => list::llen(db, rest).await,
 
-        b"DBSIZE" => dbsize(db, rest),
-
-        _ => Reply::error(format!(
-            "ERR unknown command '{}'",
-            String::from_utf8_lossy(name)
-        )),
+        _ => unknown_command(name),
     }
 }
 
-/// DBSIZE: how many keys this node holds
-fn dbsize(db: &Db, args: &[Vec<u8>]) -> Reply {
-    if !args.is_empty() {
-        return wrong_arity("dbsize");
-    }
-    Reply::Integer(db.key_count() as i64)
+/// `-NOTOWNER <epoch>`: this node didn't run the command
+fn not_owner(refused: NotOwner) -> Reply {
+    messages::not_owner_reply(refused.epoch)
 }
 
 /// The error for a command nobody implements
@@ -81,14 +80,14 @@ fn not_an_integer() -> Reply {
 fn parse_integer(bytes: &[u8]) -> Option<i64> {
     let digits = bytes.strip_prefix(b"-").unwrap_or(bytes);
     let canonical = match digits {
-        [b'0'] => digits.len() == bytes.len(), // "0" yes, "-0" no
+        [b'0'] => digits.len() == bytes.len(),
         [b'1'..=b'9', rest @ ..] => rest.iter().all(u8::is_ascii_digit),
         _ => false,
     };
     if !canonical {
         return None;
     }
-    std::str::from_utf8(bytes).ok()?.parse().ok() // still fails on overflow
+    std::str::from_utf8(bytes).ok()?.parse().ok()
 }
 
 #[cfg(test)]
@@ -99,16 +98,16 @@ mod tests {
         parts.iter().map(|p| p.as_bytes().to_vec()).collect()
     }
 
-    fn run(db: &Db, parts: &[&str]) -> Reply {
-        execute(db, &args(parts))
+    async fn run(db: &Db, parts: &[&str]) -> Reply {
+        execute(db, &args(parts)).await
     }
 
-    #[test]
-    fn command_names_are_case_insensitive() {
+    #[tokio::test]
+    async fn command_names_are_case_insensitive() {
         let db = Db::new();
-        assert_eq!(run(&db, &["ping"]), Reply::Simple("PONG".into()));
-        assert_eq!(run(&db, &["get", "k"]), Reply::Null);
-        assert_eq!(run(&db, &["llen", "k"]), Reply::Integer(0));
+        assert_eq!(run(&db, &["ping"]).await, Reply::Simple("PONG".into()));
+        assert_eq!(run(&db, &["get", "k"]).await, Reply::Null);
+        assert_eq!(run(&db, &["llen", "k"]).await, Reply::Integer(0));
     }
 
     #[test]
@@ -133,44 +132,44 @@ mod tests {
         }
     }
 
-    #[test]
-    fn unknown_command_is_an_error() {
-        assert!(matches!(run(&Db::new(), &["FOO"]), Reply::Error(_)));
+    #[tokio::test]
+    async fn unknown_command_is_an_error() {
+        assert!(matches!(run(&Db::new(), &["FOO"]).await, Reply::Error(_)));
     }
 
-    #[test]
-    fn dbsize_counts_keys_of_both_types() {
+    #[tokio::test]
+    async fn dbsize_counts_keys_of_both_types() {
         let db = Db::new();
-        assert_eq!(run(&db, &["DBSIZE"]), Reply::Integer(0));
-        run(&db, &["SET", "a", "1"]);
-        run(&db, &["RPUSH", "l", "x"]);
-        run(&db, &["SET", "a", "2"]); // overwrite: still one key
-        assert_eq!(run(&db, &["dbsize"]), Reply::Integer(2));
-        assert!(matches!(run(&db, &["DBSIZE", "x"]), Reply::Error(_)));
+        assert_eq!(run(&db, &["DBSIZE"]).await, Reply::Integer(0));
+        run(&db, &["SET", "a", "1"]).await;
+        run(&db, &["RPUSH", "l", "x"]).await;
+        run(&db, &["SET", "a", "2"]).await;
+        assert_eq!(run(&db, &["dbsize"]).await, Reply::Integer(2));
+        assert!(matches!(run(&db, &["DBSIZE", "x"]).await, Reply::Error(_)));
     }
 
-    #[test]
-    fn blocking_pops_are_gone() {
+    #[tokio::test]
+    async fn blocking_pops_are_gone() {
         assert!(matches!(
-            run(&Db::new(), &["BLPOP", "l", "0"]),
+            run(&Db::new(), &["BLPOP", "l", "0"]).await,
             Reply::Error(_)
         ));
     }
 
-    #[test]
-    fn list_commands_are_dispatched() {
+    #[tokio::test]
+    async fn list_commands_are_dispatched() {
         let db = Db::new();
-        assert_eq!(run(&db, &["rpush", "l", "a", "b"]), Reply::Integer(2));
-        assert_eq!(run(&db, &["LPUSH", "l", "c"]), Reply::Integer(3));
-        assert_eq!(run(&db, &["LLEN", "l"]), Reply::Integer(3));
+        assert_eq!(run(&db, &["rpush", "l", "a", "b"]).await, Reply::Integer(2));
+        assert_eq!(run(&db, &["LPUSH", "l", "c"]).await, Reply::Integer(3));
+        assert_eq!(run(&db, &["LLEN", "l"]).await, Reply::Integer(3));
         assert_eq!(
-            run(&db, &["lrange", "l", "0", "-1"]),
+            run(&db, &["lrange", "l", "0", "-1"]).await,
             Reply::Array(vec![
                 Reply::Bulk(b"c".to_vec()),
                 Reply::Bulk(b"a".to_vec()),
                 Reply::Bulk(b"b".to_vec()),
             ])
         );
-        assert_eq!(run(&db, &["GET", "l"]), wrong_type());
+        assert_eq!(run(&db, &["GET", "l"]).await, wrong_type());
     }
 }

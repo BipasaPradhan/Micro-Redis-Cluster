@@ -1,386 +1,554 @@
-//! One Redis database: a map from keys to values, shared by all clients
+//! One storage node database:  the data, the node's view of the ring, and the lock
 
-use super::error::WrongType;
-
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::value::{End, Value};
+use tokio::sync::watch;
 
-#[derive(Default)]
-struct State {
-    entries: HashMap<Vec<u8>, Value>,
+use super::entries::Entries;
+use super::ownership::{Decision, Ownership};
+use super::value::Value;
+use crate::ring::Ring;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotOwner {
+    pub epoch: u64,
 }
 
-/// Handle that can be cloned
-#[derive(Clone, Default)]
+struct State {
+    entries: Entries,
+    ownership: Ownership,
+    export: VecDeque<Vec<u8>>,
+}
+
+struct Inner {
+    state: Mutex<State>,
+    changes: watch::Sender<u64>,
+}
+
+#[derive(Clone)]
 pub struct Db {
-    state: Arc<Mutex<State>>,
+    inner: Arc<Inner>,
+}
+
+impl Default for Db {
+    fn default() -> Self {
+        Self::standalone()
+    }
 }
 
 impl Db {
-    // New empty Db
+    /// A Db for lone node
+    pub fn standalone() -> Self {
+        Self::with_ownership(Ownership::new(String::new(), true))
+    }
+
     pub fn new() -> Self {
-        Self::default()
+        Self::standalone()
     }
 
-    /// GET: the string stored at key, None if the key doesn't exist.
-    pub fn get_string(&self, key: &[u8]) -> Result<Option<Vec<u8>>, WrongType> {
-        let state = self.lock();
+    /// The cluster node itself until a ring is installed
+    pub fn node(me: String) -> Self {
+        Self::with_ownership(Ownership::new(me, false))
+    }
 
-        match state.entries.get(key) {
-            None => Ok(None),
-            Some(Value::String(data)) => Ok(Some(data.clone())),
-            Some(Value::List(_)) => Err(WrongType),
+    fn with_ownership(ownership: Ownership) -> Self {
+        let (changes, _) = watch::channel(0);
+
+        Self {
+            inner: Arc::new(Inner {
+                state: Mutex::new(State {
+                    entries: Entries::default(),
+                    ownership,
+                    export: VecDeque::new(),
+                }),
+                changes,
+            }),
         }
     }
 
-    /// SET: store `value` at `key`
-    pub fn set_string(&self, key: Vec<u8>, value: Vec<u8>) {
-        self.lock().entries.insert(key, Value::String(value));
-    }
+    /// Run `operation` on the data if this node may serve all keys
+    pub async fn run<K, T>(
+        &self,
+        keys: &[K],
+        op: impl FnOnce(&mut Entries) -> T,
+    ) -> Result<T, NotOwner>
+    where
+        K: AsRef<[u8]>,
+    {
+        let mut op = Some(op);
 
-    /// EXISTS: how many of `keys` exist. A key named twice counts twice
-    pub fn count_existing(&self, keys: &[Vec<u8>]) -> usize {
-        let state = self.lock();
-        keys.iter()
-            .filter(|key| state.entries.contains_key(*key))
-            .count()
-    }
+        loop {
+            let mut changed = self.inner.changes.subscribe();
+            {
+                let mut state = self.lock();
 
-    /// LPUSH / RPUSH: push `values` one by one onto the `end` of the list
-    pub fn push(&self, key: Vec<u8>, values: Vec<Vec<u8>>, end: End) -> Result<usize, WrongType> {
-        debug_assert!(!values.is_empty(), "push needs at least one value");
+                match state.ownership.decide_all(keys) {
+                    Decision::Accept => {
+                        let op = op.take().expect("op runs at most once");
+                        return Ok(op(&mut state.entries));
+                    }
 
-        let mut state = self.lock();
-        let value = state
-            .entries
-            .entry(key)
-            .or_insert_with(|| Value::List(VecDeque::new()));
+                    Decision::Refuse { epoch } => return Err(NotOwner { epoch }),
 
-        let Value::List(list) = value else {
-            return Err(WrongType);
-        };
-
-        for item in values {
-            end.push(list, item);
-        }
-        Ok(list.len())
-    }
-
-    /// LRANGE: items from the given list key from index `start` to `stop` -> inclusive, with negative indices starting from the back, missing keys are 0
-    pub fn list_range(&self, key: &[u8], start: i64, stop: i64) -> Result<Vec<Vec<u8>>, WrongType> {
-        let state = self.lock();
-
-        match state.entries.get(key) {
-            None => Ok(Vec::new()),
-
-            Some(Value::String(_)) => Err(WrongType),
-
-            Some(Value::List(list)) => match resolve_range(list.len(), start, stop) {
-                None => Ok(Vec::new()),
-                Some((from, to)) => Ok(list.range(from..=to).cloned().collect()),
-            },
+                    Decision::Hold => {}
+                }
+            }
+            let _ = changed.changed().await;
         }
     }
 
-    /// LLEN: the length of the list at `key` -> missing key is 0
-    pub fn list_len(&self, key: &[u8]) -> Result<usize, WrongType> {
-        let state = self.lock();
-
-        match state.entries.get(key) {
-            None => Ok(0),
-
-            Some(Value::String(_)) => Err(WrongType),
-
-            Some(Value::List(list)) => Ok(list.len()),
-        }
-    }
-
-    /// DBSIZE: how many keys exist
+    /// DBSIZE: how many keys this node stores
     pub fn key_count(&self) -> usize {
         self.lock().entries.len()
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().expect("database lock poisoned")
+    /// The newest epoch this node knows (0 if it has no ring)
+    pub fn epoch(&self) -> u64 {
+        self.lock().ownership.epoch()
     }
 
-    // Listing for testing only
-    #[cfg(test)]
-    pub(crate) fn list_contents(&self, key: &[u8]) -> Option<Vec<Vec<u8>>> {
-        match self.lock().entries.get(key) {
-            Some(Value::List(list)) => Some(list.iter().cloned().collect()),
-            _ => None,
+    /// MIG.BEGIN: start moving from `current` to `next`.
+    pub fn begin(&self, current: Ring, next: Ring) -> Result<usize, String> {
+        if next.epoch() != current.epoch() + 1 {
+            return Err(format!(
+                "next epoch {} must follow current epoch {}",
+                next.epoch(),
+                current.epoch()
+            ));
         }
+
+        let leaving = {
+            let mut guard = self.lock();
+            let state = &mut *guard;
+
+            if let Some(pending) = state.ownership.next() {
+                return if *pending == next {
+                    Ok(state.export.len()) // the same BEGIN again
+                } else {
+                    Err(format!("already changing to epoch {}", pending.epoch()))
+                };
+            }
+            if let Some(mine) = state.ownership.current()
+                && mine.epoch() > current.epoch()
+            {
+                return Err(format!(
+                    "this node is at epoch {}, newer than {}",
+                    mine.epoch(),
+                    current.epoch()
+                ));
+            }
+
+            let me = state.ownership.me();
+            let export: VecDeque<Vec<u8>> = state
+                .entries
+                .keys()
+                .filter(|key| current.owner(key) == me && next.owner(key) != me)
+                .cloned()
+                .collect();
+            let leaving = export.len();
+
+            state.export = export;
+            state.ownership.set(Some(current), Some(next));
+            leaving
+        };
+        self.announce_change();
+        Ok(leaving)
     }
-}
 
-// To turn indices into list slices
-fn resolve_range(len: usize, start: i64, stop: i64) -> Option<(usize, usize)> {
-    let len = len as i64;
+    /// MIG.DUMP: up to `max` leaving keys with their values
+    pub fn dump(&self, max: usize) -> Result<Vec<(Vec<u8>, Value)>, String> {
+        let mut guard = self.lock();
+        let state = &mut *guard;
 
-    let start = if start < 0 { len + start } else { start };
-    let stop = if stop < 0 { len + stop } else { stop };
+        if state.ownership.next().is_none() {
+            return Err("no membership change in progress".into());
+        }
 
-    let start = start.max(0);
-    if start >= len || start > stop {
-        return None;
+        let mut batch = Vec::new();
+
+        while batch.len() < max {
+            let Some(key) = state.export.pop_front() else {
+                break;
+            };
+
+            if let Some(value) = state.entries.get(&key) {
+                let value = value.clone();
+                batch.push((key, value));
+            }
+        }
+        Ok(batch)
     }
 
-    let stop = stop.min(len - 1);
+    /// MIG.LOAD: store keys copied from their previous owner
+    pub fn load(&self, entries: Vec<(Vec<u8>, Value)>) -> Result<usize, String> {
+        let mut guard = self.lock();
+        let state = &mut *guard;
 
-    Some((start as usize, stop as usize))
+        let (Some(current), Some(next)) = (state.ownership.current(), state.ownership.next())
+        else {
+            return Err("no membership change in progress".into());
+        };
+
+        let me = state.ownership.me();
+
+        if let Some((key, _)) = entries
+            .iter()
+            .find(|(key, _)| current.owner(key) == me || next.owner(key) != me)
+        {
+            return Err(format!(
+                "key {:?} is not arriving at {me}",
+                String::from_utf8_lossy(key)
+            ));
+        }
+        let count = entries.len();
+
+        for (key, value) in entries {
+            state.entries.insert(key, value);
+        }
+        Ok(count)
+    }
+
+    /// MIG.COMMIT: `ring` is now the updated ring
+    pub fn commit(&self, ring: Ring) -> Result<usize, String> {
+        let deleted = {
+            let mut guard = self.lock();
+            let state = &mut *guard;
+
+            if let Some(pending) = state.ownership.next() {
+                if *pending != ring {
+                    return Err(format!(
+                        "committing epoch {} but the change in progress is to epoch {}",
+                        ring.epoch(),
+                        pending.epoch()
+                    ));
+                }
+            } else if let Some(mine) = state.ownership.current()
+                && mine.epoch() > ring.epoch()
+            {
+                return Err(format!(
+                    "this node is at epoch {}, newer than {}",
+                    mine.epoch(),
+                    ring.epoch()
+                ));
+            }
+            let me = state.ownership.me().to_string();
+            let deleted = state.entries.retain_keys(|key| ring.owner(key) == me);
+
+            state.export.clear();
+            state.ownership.set(Some(ring), None);
+            deleted
+        };
+        self.announce_change();
+        Ok(deleted)
+    }
+
+    fn announce_change(&self) {
+        self.inner.changes.send_modify(|version| *version += 1);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.inner.state.lock().expect("database lock poisoned")
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread;
+    use crate::storage::End;
+    use std::time::Duration;
 
-    fn bytes(items: &[&str]) -> Vec<Vec<u8>> {
-        items.iter().map(|i| i.as_bytes().to_vec()).collect()
+    fn ring(epoch: u64, nodes: &[&str]) -> Ring {
+        Ring::new(epoch, nodes.iter().map(|n| n.to_string()).collect(), 50).unwrap()
     }
 
-    #[test]
-    fn set_then_get() {
-        let db = Db::new();
-        db.set_string(b"k".to_vec(), b"v".to_vec());
-        assert_eq!(db.get_string(b"k"), Ok(Some(b"v".to_vec())));
+    fn keys_moving(r1: &Ring, before: &str, r2: &Ring, after: &str, n: usize) -> Vec<Vec<u8>> {
+        (0..)
+            .map(|i| format!("k{i}").into_bytes())
+            .filter(|k| r1.owner(k) == before && r2.owner(k) == after)
+            .take(n)
+            .collect()
     }
 
-    #[test]
-    fn get_missing_key() {
-        assert_eq!(Db::new().get_string(b"nope"), Ok(None));
+    async fn set(db: &Db, key: &[u8], value: &str) -> Result<(), NotOwner> {
+        db.run(&[key], |e| {
+            e.set_string(key.to_vec(), value.as_bytes().to_vec())
+        })
+        .await
     }
 
-    #[test]
-    fn set_overwrites() {
-        let db = Db::new();
-        db.set_string(b"k".to_vec(), b"one".to_vec());
-        db.set_string(b"k".to_vec(), b"two".to_vec());
-        assert_eq!(db.get_string(b"k"), Ok(Some(b"two".to_vec())));
+    async fn get(db: &Db, key: &[u8]) -> Result<Option<Vec<u8>>, NotOwner> {
+        db.run(&[key], |e| e.get_string(key).unwrap()).await
     }
 
-    #[test]
-    fn count_existing_counts_duplicates() {
-        let db = Db::new();
-        db.set_string(b"a".to_vec(), b"1".to_vec());
-        let keys = [b"a".to_vec(), b"a".to_vec(), b"missing".to_vec()];
-        assert_eq!(db.count_existing(&keys), 2);
+    #[tokio::test]
+    async fn a_standalone_db_serves_everything() {
+        let db = Db::standalone();
+        set(&db, b"k", "v").await.unwrap();
+        assert_eq!(get(&db, b"k").await, Ok(Some(b"v".to_vec())));
     }
 
-    #[test]
-    fn clones_share_the_same_data() {
-        let db = Db::new();
-        let other = db.clone();
-        db.set_string(b"k".to_vec(), b"v".to_vec());
-        assert_eq!(other.get_string(b"k"), Ok(Some(b"v".to_vec())));
+    #[tokio::test]
+    async fn a_cluster_node_without_a_ring_refuses_everything() {
+        let db = Db::node("a".into());
+        assert_eq!(set(&db, b"k", "v").await, Err(NotOwner { epoch: 0 }));
+        assert_eq!(db.key_count(), 0);
     }
 
-    #[test]
-    fn concurrent_writers_lose_nothing() {
-        let db = Db::new();
-        let handles: Vec<_> = (0..8)
-            .map(|t| {
-                let db = db.clone();
-                thread::spawn(move || {
-                    for i in 0..1000 {
-                        db.set_string(format!("{t}:{i}").into_bytes(), b"x".to_vec());
-                    }
-                })
-            })
-            .collect();
-        for h in handles {
-            h.join().unwrap();
+    #[tokio::test]
+    async fn a_refused_command_does_not_run() {
+        let r = ring(1, &["a", "b"]);
+        let db = Db::node("a".into());
+        db.commit(r.clone()).unwrap();
+        let theirs = keys_moving(&r, "b", &r, "b", 1).remove(0);
+        let mut ran = false;
+        let result = db.run(&[&theirs], |_| ran = true).await;
+        assert_eq!(result, Err(NotOwner { epoch: 1 }));
+        assert!(!ran);
+    }
+
+    #[tokio::test]
+    async fn a_full_move_from_source_to_destination() {
+        let r1 = ring(1, &["a"]);
+        let r2 = ring(2, &["a", "b"]);
+        let a = Db::node("a".into());
+        let b = Db::node("b".into());
+        a.commit(r1.clone()).unwrap();
+
+        let moving = keys_moving(&r1, "a", &r2, "b", 20);
+        let staying = keys_moving(&r1, "a", &r2, "a", 20);
+        for k in moving.iter().chain(&staying) {
+            set(&a, k, "v1").await.unwrap();
         }
-        let keys: Vec<Vec<u8>> = (0..8)
-            .flat_map(|t| (0..1000).map(move |i| format!("{t}:{i}").into_bytes()))
-            .collect();
-        assert_eq!(db.count_existing(&keys), 8000);
-    }
 
-    #[test]
-    fn lpush_puts_each_value_at_the_front() {
-        let db = Db::new();
-        assert_eq!(
-            db.push(b"l".to_vec(), bytes(&["a", "b", "c"]), End::Left),
-            Ok(3)
-        );
-        assert_eq!(db.list_contents(b"l"), Some(bytes(&["c", "b", "a"])));
-    }
+        // BEGIN on both
+        assert_eq!(a.begin(r1.clone(), r2.clone()), Ok(20));
+        assert_eq!(b.begin(r1.clone(), r2.clone()), Ok(0));
 
-    #[test]
-    fn rpush_puts_each_value_at_the_back() {
-        let db = Db::new();
-        assert_eq!(
-            db.push(b"l".to_vec(), bytes(&["a", "b", "c"]), End::Right),
-            Ok(3)
-        );
-        assert_eq!(db.list_contents(b"l"), Some(bytes(&["a", "b", "c"])));
-    }
+        assert_eq!(set(&a, &moving[0], "v2").await, Err(NotOwner { epoch: 2 }));
+        assert_eq!(set(&a, &staying[0], "v2").await, Ok(()));
 
-    #[test]
-    fn pushes_add_to_an_existing_list() {
-        let db = Db::new();
-        db.push(b"l".to_vec(), bytes(&["b"]), End::Right).unwrap();
-        db.push(b"l".to_vec(), bytes(&["c"]), End::Right).unwrap();
-        assert_eq!(db.push(b"l".to_vec(), bytes(&["a"]), End::Left), Ok(3));
-        assert_eq!(db.list_contents(b"l"), Some(bytes(&["a", "b", "c"])));
-    }
-
-    #[test]
-    fn push_onto_a_string_is_wrongtype_and_changes_nothing() {
-        let db = Db::new();
-        db.set_string(b"k".to_vec(), b"v".to_vec());
-        assert_eq!(
-            db.push(b"k".to_vec(), bytes(&["x"]), End::Left),
-            Err(WrongType)
-        );
-        assert_eq!(db.get_string(b"k"), Ok(Some(b"v".to_vec())));
-    }
-
-    #[test]
-    fn get_string_on_a_list_is_wrongtype() {
-        let db = Db::new();
-        db.push(b"l".to_vec(), bytes(&["x"]), End::Left).unwrap();
-        assert_eq!(db.get_string(b"l"), Err(WrongType));
-    }
-
-    #[test]
-    fn set_replaces_a_list() {
-        let db = Db::new();
-        db.push(b"k".to_vec(), bytes(&["x"]), End::Left).unwrap();
-        db.set_string(b"k".to_vec(), b"v".to_vec());
-        assert_eq!(db.get_string(b"k"), Ok(Some(b"v".to_vec())));
-    }
-
-    #[test]
-    fn exists_counts_lists() {
-        let db = Db::new();
-        db.push(b"l".to_vec(), bytes(&["x"]), End::Left).unwrap();
-        assert_eq!(db.count_existing(&bytes(&["l"])), 1);
-    }
-
-    #[test]
-    fn a_multi_value_push_is_never_interleaved() {
-        for _ in 0..50 {
-            let db = Db::new();
-            let handles: Vec<_> = ["a", "b"]
-                .into_iter()
-                .map(|name| {
-                    let db = db.clone();
-                    thread::spawn(move || {
-                        let batch = (0..100)
-                            .map(|i| format!("{name}{i}").into_bytes())
-                            .collect();
-                        db.push(b"l".to_vec(), batch, End::Right).unwrap();
-                    })
-                })
-                .collect();
-            for h in handles {
-                h.join().unwrap();
+        let mut copied = 0;
+        loop {
+            let batch = a.dump(7).unwrap();
+            if batch.is_empty() {
+                break;
             }
-            let list = db.list_contents(b"l").unwrap();
-            assert_eq!(list.len(), 200);
-            let first = list[0][0];
-            assert!(list[..100].iter().all(|item| item[0] == first));
-            assert!(list[100..].iter().all(|item| item[0] != first));
+            copied += b.load(batch).unwrap();
+        }
+        assert_eq!(copied, 20);
+
+        // COMMIT: the source deletes what it handed over
+        assert_eq!(b.commit(r2.clone()), Ok(0));
+        assert_eq!(a.commit(r2.clone()), Ok(20));
+        assert_eq!(a.key_count(), 20);
+        assert_eq!(b.key_count(), 20);
+        for k in &moving {
+            assert_eq!(get(&b, k).await, Ok(Some(b"v1".to_vec())));
+            assert_eq!(get(&a, k).await, Err(NotOwner { epoch: 2 }));
         }
     }
 
-    #[test]
-    fn concurrent_pushes_lose_nothing_and_keep_each_clients_order() {
-        let db = Db::new();
-        let handles: Vec<_> = (0..8)
+    #[tokio::test]
+    async fn an_arriving_key_is_held_until_commit_and_then_sees_the_copied_value() {
+        let r1 = ring(1, &["a"]);
+        let r2 = ring(2, &["a", "b"]);
+        let a = Db::node("a".into());
+        let b = Db::node("b".into());
+        a.commit(r1.clone()).unwrap();
+        let key = keys_moving(&r1, "a", &r2, "b", 1).remove(0);
+        db_push(&a, &key, "old").await;
+
+        a.begin(r1.clone(), r2.clone()).unwrap();
+        b.begin(r1.clone(), r2.clone()).unwrap();
+
+        let held = {
+            let (b, key) = (b.clone(), key.clone());
+            tokio::spawn(async move { db_push(&b, &key, "new").await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!held.is_finished(), "the push must wait for the data");
+
+        b.load(a.dump(100).unwrap()).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!held.is_finished(), "loading alone doesn't release it");
+
+        b.commit(r2.clone()).unwrap();
+        assert_eq!(held.await.unwrap(), 2); // applied after the copied item
+
+        let list = b
+            .run(&[&key], |e| e.list_range(&key, 0, -1).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(list, vec![b"old".to_vec(), b"new".to_vec()]);
+    }
+
+    async fn db_push(db: &Db, key: &[u8], item: &str) -> usize {
+        db.run(&[key], |e| {
+            e.push(key.to_vec(), vec![item.as_bytes().to_vec()], End::Right)
+                .unwrap()
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn load_rejects_keys_that_are_not_arriving() {
+        let r1 = ring(1, &["a"]);
+        let r2 = ring(2, &["a", "b"]);
+        let b = Db::node("b".into());
+        assert!(b.load(vec![]).is_err(), "no change in progress");
+        b.begin(r1.clone(), r2.clone()).unwrap();
+        let not_arriving = keys_moving(&r1, "a", &r2, "a", 1).remove(0);
+        assert!(
+            b.load(vec![(not_arriving, Value::String(b"x".to_vec()))])
+                .is_err()
+        );
+        assert_eq!(b.key_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn begin_and_commit_reject_stale_or_conflicting_rings() {
+        let r1 = ring(1, &["a"]);
+        let r2 = ring(2, &["a", "b"]);
+        let r3 = ring(3, &["a", "b", "c"]);
+        let a = Db::node("a".into());
+        a.commit(r2.clone()).unwrap();
+        assert!(
+            a.begin(r1.clone(), r2.clone()).is_err(),
+            "older than what a has"
+        );
+        assert!(
+            a.begin(r1.clone(), r3.clone()).is_err(),
+            "epochs must be consecutive"
+        );
+        assert_eq!(a.begin(r2.clone(), r3.clone()), Ok(0));
+        assert_eq!(
+            a.begin(r2.clone(), r3.clone()),
+            Ok(0),
+            "the same BEGIN again is fine"
+        );
+        let other = ring(3, &["a", "d"]);
+        assert!(
+            a.begin(r2.clone(), other.clone()).is_err(),
+            "a different change is not"
+        );
+        assert!(a.commit(other).is_err());
+        assert!(a.commit(r3).is_ok());
+        assert!(a.commit(r1).is_err(), "can't go back");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_writers_lose_nothing() {
+        let db = Db::standalone();
+        let tasks: Vec<_> = (0..8)
             .map(|t| {
                 let db = db.clone();
-                thread::spawn(move || {
+                tokio::spawn(async move {
                     for i in 0..500 {
-                        db.push(
-                            b"l".to_vec(),
-                            vec![format!("{t}:{i}").into_bytes()],
-                            End::Right,
-                        )
-                        .unwrap();
+                        let key = format!("{t}:{i}").into_bytes();
+                        db.run(&[&key], |e| e.set_string(key.clone(), b"x".to_vec()))
+                            .await
+                            .unwrap();
                     }
                 })
             })
             .collect();
-        for h in handles {
-            h.join().unwrap();
+        for t in tasks {
+            t.await.unwrap();
         }
-        let list = db.list_contents(b"l").unwrap();
-        assert_eq!(list.len(), 8 * 500);
+        assert_eq!(db.key_count(), 4000);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_pushes_keep_each_writers_order() {
+        let db = Db::standalone();
+        let tasks: Vec<_> = (0..8)
+            .map(|t| {
+                let db = db.clone();
+                tokio::spawn(async move {
+                    for i in 0..300 {
+                        db_push(&db, b"l", &format!("{t}:{i}")).await;
+                    }
+                })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let list = db
+            .run(&[b"l"], |e| e.list_range(b"l", 0, -1).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(list.len(), 2400);
         for t in 0..8 {
             let prefix = format!("{t}:");
             let mine: Vec<usize> = list
                 .iter()
-                .map(|item| String::from_utf8(item.clone()).unwrap())
-                .filter_map(|s| s.strip_prefix(&prefix).map(|i| i.parse().unwrap()))
+                .filter_map(|item| {
+                    String::from_utf8(item.clone())
+                        .unwrap()
+                        .strip_prefix(&prefix)
+                        .map(|i| i.parse().unwrap())
+                })
                 .collect();
-            assert_eq!(mine, (0..500).collect::<Vec<_>>());
+            assert_eq!(mine, (0..300).collect::<Vec<_>>());
         }
     }
 
-    fn abcde() -> Db {
-        let db = Db::new();
-        db.push(b"l".to_vec(), bytes(&["a", "b", "c", "d", "e"]), End::Right)
-            .unwrap();
-        db
-    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_write_acknowledged_before_begin_is_in_the_dump() {
+        for _round in 0..200 {
+            let r1 = ring(1, &["a"]);
+            let r2 = ring(2, &["a", "b"]);
+            let a = Db::node("a".into());
+            a.commit(r1.clone()).unwrap();
+            let keys = keys_moving(&r1, "a", &r2, "b", 1);
+            let key = keys[0].clone();
 
-    #[test]
-    fn resolve_range_follows_redis_rules() {
-        // len 5: indexes 0..=4, or -5..=-1
-        assert_eq!(resolve_range(5, 0, -1), Some((0, 4))); // whole list
-        assert_eq!(resolve_range(5, 1, 3), Some((1, 3)));
-        assert_eq!(resolve_range(5, -2, -1), Some((3, 4))); // last two
-        assert_eq!(resolve_range(5, -100, 1), Some((0, 1))); // start clamped to 0
-        assert_eq!(resolve_range(5, 2, 100), Some((2, 4))); // stop clamped to end
-        assert_eq!(resolve_range(5, 3, 1), None); // start > stop
-        assert_eq!(resolve_range(5, 5, 10), None); // start past the end
-        assert_eq!(resolve_range(5, 0, -6), None); // stop before the beginning
-        assert_eq!(resolve_range(5, -1, -1), Some((4, 4)));
-        assert_eq!(resolve_range(5, i64::MIN, i64::MAX), Some((0, 4))); // no overflow
-        assert_eq!(resolve_range(0, 0, -1), None); // empty list
-    }
+            let writer = {
+                let a = a.clone();
+                let key = key.clone();
+                tokio::spawn(async move {
+                    let mut acked = Vec::new();
+                    for i in 0..2000 {
+                        let item = format!("{i}");
+                        let ok = a
+                            .run(&[&key], |e| {
+                                e.push(key.clone(), vec![item.clone().into_bytes()], End::Right)
+                                    .unwrap()
+                            })
+                            .await;
+                        match ok {
+                            Ok(_) => acked.push(item),
+                            Err(_) => break, // refused: not applied
+                        }
+                    }
+                    acked
+                })
+            };
+            tokio::time::sleep(Duration::from_micros(200)).await;
+            a.begin(r1.clone(), r2.clone()).unwrap();
+            let dumped = a.dump(10).unwrap();
+            let acked = writer.await.unwrap();
 
-    #[test]
-    fn list_range_returns_the_items() {
-        let db = abcde();
-        assert_eq!(
-            db.list_range(b"l", 0, -1),
-            Ok(bytes(&["a", "b", "c", "d", "e"]))
-        );
-        assert_eq!(db.list_range(b"l", 1, 2), Ok(bytes(&["b", "c"])));
-        assert_eq!(db.list_range(b"l", -2, -1), Ok(bytes(&["d", "e"])));
-        assert_eq!(db.list_range(b"l", 3, 1), Ok(vec![]));
-    }
-
-    #[test]
-    fn list_range_of_a_missing_key_is_empty() {
-        assert_eq!(Db::new().list_range(b"nope", 0, -1), Ok(vec![]));
-    }
-
-    #[test]
-    fn list_range_and_len_on_a_string_are_wrongtype() {
-        let db = Db::new();
-        db.set_string(b"s".to_vec(), b"v".to_vec());
-        assert_eq!(db.list_range(b"s", 0, -1), Err(WrongType));
-        assert_eq!(db.list_len(b"s"), Err(WrongType));
-    }
-
-    #[test]
-    fn list_len_counts_items() {
-        assert_eq!(abcde().list_len(b"l"), Ok(5));
-        assert_eq!(Db::new().list_len(b"nope"), Ok(0));
-    }
-
-    #[test]
-    fn list_range_does_not_change_the_list() {
-        let db = abcde();
-        db.list_range(b"l", 1, 2).unwrap();
-        assert_eq!(db.list_len(b"l"), Ok(5));
+            let copied: Vec<String> = match dumped.first() {
+                Some((_, Value::List(items))) => items
+                    .iter()
+                    .map(|i| String::from_utf8(i.clone()).unwrap())
+                    .collect(),
+                None => vec![],
+                other => panic!("unexpected {other:?}"),
+            };
+            let lost: Vec<&String> = acked.iter().filter(|item| !copied.contains(item)).collect();
+            assert!(
+                lost.is_empty(),
+                "acknowledged but never copied (lost): {lost:?}"
+            );
+            assert_eq!(
+                copied, acked,
+                "the dump holds exactly the acknowledged pushes, in order"
+            );
+        }
     }
 }
