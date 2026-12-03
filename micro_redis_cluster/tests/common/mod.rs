@@ -9,7 +9,13 @@ use resp_rs::resp2::{Codec, Frame};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::codec::Framed;
 
-/// Start a server on a random free port and return its address
+pub async fn start_node() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(micro_redis_cluster::server::serve_node(listener));
+    addr
+}
+
 pub async fn start_server() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

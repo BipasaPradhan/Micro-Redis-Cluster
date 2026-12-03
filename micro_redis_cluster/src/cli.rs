@@ -17,6 +17,10 @@ pub struct Args {
     /// The address other machines use to reach this node ("ip:port")
     #[arg(long)]
     pub advertise: Option<String>,
+
+    /// Serve lone node (e.g. for benchmarking)
+    #[arg(long)]
+    pub standalone: bool,
 }
 
 impl Args {
@@ -24,10 +28,12 @@ impl Args {
     pub fn advertised(&self) -> Result<String, String> {
         match &self.advertise {
             Some(addr) => Ok(addr.clone()),
+
             None if self.host == "0.0.0.0" || self.host == "::" => Err(format!(
                 "binding {} needs --advertise <ip:port>, the address other machines use",
                 self.host
             )),
+
             None => Ok(format!("{}:{}", self.host, self.port)),
         }
     }

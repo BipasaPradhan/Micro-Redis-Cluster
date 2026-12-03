@@ -53,6 +53,7 @@ async fn run(args: Args) -> Result<(), String> {
         Command::AddNode { addr } => vec!["ADDNODE", addr],
         Command::RemoveNode { addr } => vec!["REMOVENODE", addr],
     };
+
     let reply = coordinator
         .call(&request)
         .await
@@ -64,12 +65,11 @@ async fn run(args: Args) -> Result<(), String> {
 
     match args.command {
         Command::Status => print_status(&reply),
-        Command::AddNode { addr } => {
-            println!("added {addr}");
-            Ok(())
-        }
-        Command::RemoveNode { addr } => {
-            println!("removed {addr}");
+        Command::AddNode { .. } | Command::RemoveNode { .. } => {
+            match &reply {
+                Frame::SimpleString(summary) => println!("{}", String::from_utf8_lossy(summary)),
+                other => println!("{other:?}"),
+            }
             Ok(())
         }
     }

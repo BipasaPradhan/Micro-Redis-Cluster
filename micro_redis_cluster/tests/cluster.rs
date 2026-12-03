@@ -1,12 +1,11 @@
-//! A whole static cluster in one test process: 3 storage nodes, a coordinator
-//! and 2 routers, each on its own random port, talking over real TCP.
+//! A whole static cluster in one test process: 3 storage nodes, a coordinator and 2 routers, each on its own random port, talking over real TCP.
 
 mod common;
 
 use std::net::SocketAddr;
 
 use bytes::Bytes;
-use common::{Client, bulk, int, null, ok, start_server};
+use common::{Client, bulk, int, ok, start_node};
 use micro_redis_cluster::{coordinator, ring::Ring, router};
 use resp_rs::resp2::Frame;
 use tokio::net::TcpListener;
@@ -21,7 +20,7 @@ struct Cluster {
 async fn start_cluster() -> Cluster {
     let mut nodes = Vec::new();
     for _ in 0..3 {
-        nodes.push(start_server().await);
+        nodes.push(start_node().await);
     }
     let ring = Ring::new(1, nodes.iter().map(|a| a.to_string()).collect(), 50).unwrap();
 
@@ -77,17 +76,17 @@ async fn every_key_is_stored_on_its_owner_and_nowhere_else() {
         let key = format!("key:{i}");
         let owner = cluster.ring.owner(key.as_bytes());
         for (n, node) in direct.iter_mut().enumerate() {
-            let expected = if cluster.nodes[n].to_string() == owner {
+            let reply = node.cmd(&["GET", &key]).await;
+            if cluster.nodes[n].to_string() == owner {
                 per_node[n] += 1;
-                bulk(&i.to_string())
+                assert_eq!(reply, bulk(&i.to_string()), "{key} on its owner");
             } else {
-                null()
-            };
-            assert_eq!(
-                node.cmd(&["GET", &key]).await,
-                expected,
-                "{key} on node {n}"
-            );
+                // every other node refuses it outright
+                assert!(
+                    format!("{reply:?}").contains("NOTOWNER"),
+                    "{key} on node {n}: {reply:?}"
+                );
+            }
         }
     }
     assert!(

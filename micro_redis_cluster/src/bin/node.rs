@@ -16,7 +16,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    if let Err(e) = server::run(&args.host, args.port, &advertise).await {
+    if let Err(e) = server::run(&args.host, args.port, &advertise, args.standalone).await {
         eprintln!("node: {e}");
         return ExitCode::FAILURE;
     }
