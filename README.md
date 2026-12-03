@@ -111,8 +111,6 @@ CTL=./target/release/cluster-ctl       # --coordinator defaults to 127.0.0.1:740
 
 $CTL status      # epoch, nodes, keys per node, change in progress
 
-$CTL status --watch      # the same, refreshed every 0.5 s until Ctrl-C
-
 ./scripts/start-node.sh 7004      # a fresh, empty node (will print 127.0.0.1:7004)
 
 $CTL add-node 127.0.0.1:7004      # returns once its keys have arrived
@@ -121,9 +119,8 @@ $CTL add-node 127.0.0.1:7004      # returns once its keys have arrived
 $CTL remove-node 127.0.0.1:7001      # returns once its keys have been moved off
 # removing 127.0.0.1:7001: done, epoch 3, <n> keys moved in <t> ms
 
-MRC_NODE_ADDR=127.0.0.1:7001 ./scripts/stop-node.sh   # safe to stop, shut down and remove
+MRC_NODE_ADDR=127.0.0.1:7001 ./scripts/stop-node.sh   # safe to stop, shut down and remove (only that node)
 ```
-While a change runs, add-node / remove-node show its progress. 
 
 `cluster-ctl` exits `0` when the change has finished, and `1` with a message if it was rejected.
 
