@@ -126,7 +126,6 @@ MRC_NODE_ADDR=127.0.0.1:7001 ./scripts/stop-node.sh   # safe to stop, shut down 
 
 ### Running mrc-check against it 
 >NOTE: This is assuming mrc-check is added to path (if not, build it, and instead of using `mrc-check` use the path to the binary (in target) instead.)
-
 ```bash
 # Example
 ./scripts/stop-cluster.sh; ./scripts/start-cluster.sh
@@ -143,7 +142,7 @@ mrc-check run --router 127.0.0.1:6379 --router 127.0.0.1:6380 \
 scripts/check-all.sh            # all of them,
 scripts/check-all.sh quick      # the three basic ones the spec requires
 
-MRC_CHECK=/path/to/goms-2026-t1-tools/target/release/mrc-check scripts/check-all.sh quick                    # if the checker is not in PATH, we need to specify path.      
+MRC_CHECK="$PWD/goms-2026-t1-tools/target/release/mrc-check" scripts/check-all.sh                         # if the checker is not in PATH, we need to specify path (absolute path).      
 ```
 
 ## How It Works & Protocol
