@@ -59,6 +59,12 @@ Everything speaks `RESP2`, so any process can be inspected with `redis-cli`.
     ```
 
 ### Starting a Cluster (One Machine)
+Make sure that the scripts are executable with:
+```bash
+chmod +x scripts/*.sh
+```
+
+Then, 
 ```bash
 ./scripts/start-cluster.sh                       # default 1000 virtual nodes
 

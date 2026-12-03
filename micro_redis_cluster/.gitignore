@@ -3,3 +3,5 @@
 mrc-history-*.jsonl
 ../goms-2026-t1-tools
 mrc-check
+results/*.csv
+results/*.txt
