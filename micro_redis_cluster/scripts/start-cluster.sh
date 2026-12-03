@@ -30,5 +30,5 @@ done
 
 echo "cluster is up:"
 echo "  coordinator: $coordinator"
-echo "  nodes: $nodes  (${VNODES:-100} vnodes each)"
+echo "  nodes: $nodes (${VNODES:-100} vnodes each)"
 echo "  routers: $routers"
